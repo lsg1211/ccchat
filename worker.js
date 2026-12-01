@@ -23,6 +23,8 @@ function nickToAlias(nick) {
  * target 优先用 registration_id（SDK 注册成功即有，最可靠），
  * 没有 rid 时才退回 alias（二次设置，国产机上易失败）。 */
 async function jpushPush(env, target, msgId) {
+  // 已改用客户端轮询本地通知（喝水提醒），关闭极光避免同一条消息弹两次；想恢复极光删掉这行
+  return;
   const key = env.JPUSH_KEY, secret = env.JPUSH_SECRET;
   if (!key || !secret || !target) return;
   const auth = 'Basic ' + btoa(key + ':' + secret);
@@ -34,9 +36,9 @@ async function jpushPush(env, target, msgId) {
     platform: 'android',
     audience,
     notification: {
-      alert: '你有一条新消息',
+      alert: '敦行提醒你喝水啦',
       android: {
-        alert: '你有一条新消息',
+        alert: '敦行提醒你喝水啦',
         extras: { from_message: '1', mid: String(msgId || '') }
       }
     },
@@ -754,8 +756,8 @@ export default {
 // 简单 HTML 实体解码 + 标签剥离（小说正文清洗用）
 function stripHtml(s) {
   return String(s || '')
-    .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+    .replace(/ /g, ' ').replace(/&/g, '&').replace(/</g, '<')
+    .replace(/>/g, '>').replace(/"/g, '"').replace(/'/g, "'")
     .replace(/<br\s*\/?>/gi, '\n').replace(/<\/p>/gi, '\n')
     .replace(/<[^>]+>/g, '').replace(/\r/g, '');
 }
@@ -794,8 +796,8 @@ const NEWS_CATS = { rec: '推荐', news: '要闻', tech: '科技', finance: '财
 function cleanArticleHtml(raw) {
   let h = String(raw || '')
     .replace(/<!\[CDATA\[|\]\]>/g, '')
-    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'").replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&');
+    .replace(/</g, '<').replace(/>/g, '>').replace(/"/g, '"')
+    .replace(/'|'/g, "'").replace(/ /g, ' ').replace(/&/g, '&');
   // 去整块脚本/样式/iframe
   h = h.replace(/<script[\s\S]*?<\/script>/gi, '')
        .replace(/<style[\s\S]*?<\/style>/gi, '')
@@ -835,7 +837,7 @@ function parseRSS(xml, sourceName) {
     // 正文 HTML：优先用 content:encoded（通常更全），其次 description
     const fullRaw = g('content:encoded') || g('description') || '';
     const full = cleanArticleHtml(fullRaw);
-    const htmlRaw = descRaw.replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+    const htmlRaw = descRaw.replace(/</g, '<').replace(/>/g, '>');
     const imgs = [];
     const imRe = /<img[^>]+src=["']([^"']+\.(?:jpg|jpeg|png|webp)[^"']*)["']/gi;
     let im;
@@ -906,8 +908,8 @@ function cleanNovelText(raw) {
   return String(raw || '')
     .replace(/<br\s*\/?>/gi, '\n').replace(/<\/p>/gi, '\n')
     .replace(/<[^>]+>/g, '')
-    .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+    .replace(/ /g, ' ').replace(/&/g, '&').replace(/</g, '<')
+    .replace(/>/g, '>').replace(/"/g, '"').replace(/'/g, "'")
     .replace(/\r/g, '').split('\n').map(x => x.replace(/\u3000/g, ' ').trim())
     .filter(x => x && !/章节错误|点此举报|请记住|手机阅读|最新网址|手机站|www\.|\.com|百度搜索|笔趣阁.*收录|侵权.*删除|全屏阅读|加入书签/i.test(x))
     .join('\n').trim();
