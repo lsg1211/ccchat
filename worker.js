@@ -229,7 +229,15 @@ export class ChatRoom extends DurableObject {
     // 先按时间倒序取最新，再反转回正序，保证重进聊天时新消息不会因截断而丢失
     const history = this.sql.exec("SELECT * FROM messages WHERE kind NOT IN ('read','ticker','anniv') ORDER BY ts DESC LIMIT 500").toArray()
       .reverse()
-      .map(r => ({ id: r.id, nick: r.nick, color: r.color, av: r.av || '', uid: r.uid || '', kind: r.kind, content: r.content, ts: r.ts, quote: r.quote || null }));
+      .map(r => {
+        // 引用信息入库时是 JSON 字符串，下发前解析回对象，
+        // 否则客户端 optJSONObject("quote") 拿到字符串会解析失败、引用标记丢失
+        let q = null;
+        if (r.quote) {
+          try { q = typeof r.quote === 'string' ? JSON.parse(r.quote) : r.quote; } catch (e) { q = null; }
+        }
+        return { id: r.id, nick: r.nick, color: r.color, av: r.av || '', uid: r.uid || '', kind: r.kind, content: r.content, ts: r.ts, quote: q };
+      });
     server.send(JSON.stringify({ type: 'history', messages: history }));
 
     // 系统欢迎消息（只推送，不入库，避免每次连接都刷屏）
