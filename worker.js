@@ -211,17 +211,31 @@ export class ChatRoom extends DurableObject {
       return new Response('Expected websocket', { status: 426 });
     }
     // 昵称与颜色由客户端在连接时带上，存入 attachment 以便休眠后恢复
-    const nick = decodeURIComponent(url.searchParams.get('nick') || '匿名').slice(0, 20) || '匿名';
-    const color = /^#[0-9a-fA-F]{6}$/.test(url.searchParams.get('color') || '') ? url.searchParams.get('color') : '#6a8caf';
-    const av = String(url.searchParams.get('av') || '').slice(0, 16);
+    let nick = decodeURIComponent(url.searchParams.get('nick') || '匿名').slice(0, 20) || '匿名';
+    let color = /^#[0-9a-fA-F]{6}$/.test(url.searchParams.get('color') || '') ? url.searchParams.get('color') : '#6a8caf';
+    let av = String(url.searchParams.get('av') || '').slice(0, 16);
     const clientUid = String(url.searchParams.get('uid') || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
+
+    // 服务端权威身份：若该 uid 曾被改名/改头像（无论谁改的），用持久化的值覆盖客户端本地带的旧值。
+    // 否则对方重连时会用自己本地存的旧 nick/av 重新注册，把改名还原回去。
+    let locked = false;
+    if (clientUid) {
+      try {
+        const pm = await this.ctx.storage.get('profile:' + clientUid);
+        if (pm) {
+          if (pm.nick) { nick = String(pm.nick).slice(0, 20); locked = true; }
+          if (pm.av !== undefined) { av = String(pm.av || '').slice(0, 16); locked = true; }
+          if (pm.color && /^#[0-9a-fA-F]{6}$/.test(pm.color)) color = pm.color;
+        }
+      } catch (e) {}
+    }
 
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     this.ctx.acceptWebSocket(server);
     // cid：每次连接的唯一标识，通话信令按 cid 精确路由，避免重名冲突
     const cid = uid().replace(/-/g, '').slice(0, 12);
-    server.serializeAttachment({ nick, color, av, uid: clientUid, cid, joinedAt: now() });
+    server.serializeAttachment({ nick, color, av, uid: clientUid, cid, locked, joinedAt: now() });
     server.send(JSON.stringify({ type: 'self', cid }));
 
     // 向新连接推送历史
@@ -342,6 +356,26 @@ export class ChatRoom extends DurableObject {
         }
       } catch {}
 
+      // 持久化权威身份：按 uid 存下改名后的昵称/头像，对方（或自己）下次重连时
+      // 用它覆盖客户端本地仍存的旧值，避免一上线就把改名还原。
+      try {
+        if (resolvedUid) {
+          const prev = (await this.ctx.storage.get('profile:' + resolvedUid)) || {};
+          const rec = {
+            nick: finalNick || prev.nick || '',
+            av: finalAv !== undefined ? finalAv : (prev.av || ''),
+            color: prev.color || '',
+            ts: now()
+          };
+          await this.ctx.storage.put('profile:' + resolvedUid, rec);
+          // 被改者当前在线的连接也锁定身份，防止后续发消息用本地旧头像把 attachment 改回去
+          for (const w2 of this.ctx.getWebSockets()) {
+            const b = w2.deserializeAttachment() || {};
+            if (b.uid === resolvedUid) { b.locked = true; w2.serializeAttachment(b); }
+          }
+        }
+      } catch (e) { console.log('persist profile error', String(e && e.message || e)); }
+
       // 全员广播：各客户端即时刷新已渲染消息的昵称/头像（不用重进）
       this.broadcastPresence();
       this.broadcast({ type: 'profile', uid: resolvedUid || '', from: from || '', nick: finalNick || '', avatar: finalAv });
@@ -365,7 +399,8 @@ export class ChatRoom extends DurableObject {
     // 不能用 String()——否则会变成 "[object Object]"，前端无法解析。
     const maxLen = (kind === 'voice' || kind === 'image') ? 1500000 : 20000;
     // 随消息更新连接上的头像（在线列表即时反映）
-    if (data.avatar) {
+    // locked 连接的头像由服务端权威身份决定，忽略客户端本地仍存的旧头像，避免把改名改头像还原
+    if (data.avatar && !who.locked) {
       try {
         const a = ws.deserializeAttachment() || {};
         a.av = String(data.avatar).slice(0, 16);
@@ -388,7 +423,7 @@ export class ChatRoom extends DurableObject {
         content: serialize(data.quote.content).slice(0, 200)
       };
     }
-    const av = String(data.avatar || who.av || '').slice(0, 16);
+    const av = String(who.locked ? (who.av || '') : (data.avatar || who.av || '')).slice(0, 16);
     const msgUid = String(who.uid || data.uid || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
     const msg = { id: uid(), nick: who.nick, color: who.color, av, uid: msgUid, kind, content, ts: now(), quote };
 
