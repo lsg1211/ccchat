@@ -11,6 +11,21 @@ import { DurableObject } from 'cloudflare:workers';
 const uid = () => crypto.randomUUID();
 const now = () => Date.now();
 
+/* ==================== 在线更新配置 ====================
+ * 客户端启动时会请求 /api/version，用这里的 versionCode 与其内建版本比对，
+ * 有更新就按 apkUrl 下载安装。以后每次发版只需改这里 4 个值 + 部署 Worker，
+ * 客户端不用重新打包、不用改代码。
+ * 注意：apkUrl 必须是浏览器/App 能直接下载到的「已签名 APK」公网直链，
+ *       且签名必须与当前安装包一致（都用同一个 debug keystore），否则装不上。
+ */
+const APP_UPDATE = {
+  versionCode: 159,                 // 比客户端内建版本大即提示更新（客户端本次发版也是 159）
+  versionName: '1.0.0-v21',         // 展示给用户的版本号
+  apkUrl: 'https://chat.lsy1211.top/onebox-latest.apk', // TODO: 换成你下载页的真实签名 APK 直链
+  note: '修复历史分页/进入闪屏/表情退格，新增在线更新',
+  force: false,                     // true = 强更（用户不能跳过）
+};
+
 /* 极光推送：把中文昵称编码成 ASCII alias（极光 alias 只允许字母数字及部分符号） */
 function nickToAlias(nick) {
   const bytes = new TextEncoder().encode(String(nick || '匿名'));
@@ -269,6 +284,28 @@ export class ChatRoom extends DurableObject {
     let data;
     try { data = JSON.parse(raw); } catch { return; }
     const who = ws.deserializeAttachment() || { nick: '匿名', color: '#6a8caf' };
+
+    // 上拉加载更早历史：客户端带上当前最早一条的 ts，返回它之前的 PAGE 条真实消息。
+    // 只回给请求的这条连接，不广播、不入库。hasMore 表示前面是否还有更多。
+    if (data?.type === 'history_before') {
+      const before = Number(data.before) || 0;
+      const PAGE = 500;
+      // 取 before 之前的、按时间倒序的 PAGE 条（多取 1 条判断 hasMore）
+      const rows = this.sql.exec(
+        "SELECT * FROM messages WHERE kind NOT IN ('read','ticker','anniv') AND ts < ? ORDER BY ts DESC LIMIT ?",
+        before, PAGE + 1
+      ).toArray();
+      const hasMore = rows.length > PAGE;
+      const page = rows.slice(0, PAGE).reverse().map(r => {
+        let q = null;
+        if (r.quote) {
+          try { q = typeof r.quote === 'string' ? JSON.parse(r.quote) : r.quote; } catch (e) { q = null; }
+        }
+        return { id: r.id, nick: r.nick, color: r.color, av: r.av || '', uid: r.uid || '', kind: r.kind, content: r.content, ts: r.ts, quote: q };
+      });
+      try { ws.send(JSON.stringify({ type: 'history_older', messages: page, hasMore, before })); } catch (e) {}
+      return;
+    }
 
     // 音视频通话信令：按对方 cid 定向转发，不入库、不广播
     if (data?.type === 'signal') {
@@ -589,6 +626,18 @@ export default {
     // 健康检查
     if (url.pathname === '/api/health') {
       return json({ ok: true, service: 'bianqian-private-chat', ts: now() });
+    }
+
+    // 在线更新：版本检查（客户端启动请求；同时兼容 version.json 的取法）
+    if (url.pathname === '/api/version' || url.pathname === '/version.json') {
+      return json({
+        ok: true,
+        versionCode: APP_UPDATE.versionCode,
+        versionName: APP_UPDATE.versionName,
+        apkUrl: APP_UPDATE.apkUrl,
+        note: APP_UPDATE.note,
+        force: !!APP_UPDATE.force,
+      });
     }
 
     // App 上报极光 registrationID（nick/rid/alias 走 query，避免 body 解析）
