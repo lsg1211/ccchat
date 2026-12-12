@@ -19,10 +19,11 @@ const now = () => Date.now();
  *       且签名必须与当前安装包一致（都用同一个 debug keystore），否则装不上。
  */
 const APP_UPDATE = {
-  versionCode: 163,                 // 比客户端内建版本大即提示更新（客户端本次发版也是 163）
-  versionName: '1.0.0-v25',         // 展示给用户的版本号
+  versionCode: 164,                 // 比客户端内建版本大即提示更新（客户端本次发版也是 164）
+  versionName: '1.0.0-v26',         // 展示给用户的版本号
   apkUrl: 'https://aad12d092ed957352.app.workbuddy.host/onebox-latest.apk?sharecode=WSG3XLICIJ', // 固定文件名：每次发版只需覆盖下载页的 onebox-latest.apk，无需改这里
-  note: '彻底修复进聊天页停在旧消息：列表初始即定位最新消息，页面不再滚动',
+  versionJsonUrl: 'https://aad12d092ed957352.app.workbuddy.host/version.json?sharecode=WSG3XLICIJ', // 版本配置实时从这里读：以后发版改 version.json 即可，worker 不用动
+  note: '微信式翻历史：上拉加载更早并锚定视口不跳，进去永远停在最新消息',
   force: false,                     // true = 强更（用户不能跳过）
 };
 
@@ -629,7 +630,26 @@ export default {
     }
 
     // 在线更新：版本检查（客户端启动请求；同时兼容 version.json 的取法）
+    // 优先实时读下载页的 version.json（带 sharecode），读到什么版本就下发什么版本——
+    // 以后发版只需覆盖下载页的 version.json 和安装包，无需再改 worker、无需重新部署。
+    // 读取失败（网络抖动/CDN 未刷新）时回退到下面的内嵌 APP_UPDATE 常量，保证更新不中断。
     if (url.pathname === '/api/version' || url.pathname === '/version.json') {
+      try {
+        const vr = await fetch(APP_UPDATE.versionJsonUrl + '&_t=' + Date.now(), { cf: { cacheTtl: 0 } });
+        if (vr.ok) {
+          const v = await vr.json();
+          if (v && Number.isInteger(v.versionCode)) {
+            return json({
+              ok: true,
+              versionCode: v.versionCode,
+              versionName: v.versionName || APP_UPDATE.versionName,
+              apkUrl: v.apkUrl || APP_UPDATE.apkUrl,
+              note: v.note || APP_UPDATE.note,
+              force: !!v.force,
+            });
+          }
+        }
+      } catch (e) { /* 读不到就走下面的回退 */ }
       return json({
         ok: true,
         versionCode: APP_UPDATE.versionCode,
