@@ -21,7 +21,7 @@ const now = () => Date.now();
 const APP_UPDATE = {
   versionCode: 159,                 // 比客户端内建版本大即提示更新（客户端本次发版也是 159）
   versionName: '1.0.0-v21',         // 展示给用户的版本号
-  apkUrl: 'https://chat.lsy1211.top/onebox-latest.apk', // TODO: 换成你下载页的真实签名 APK 直链
+  apkUrl: 'https://aad12d092ed957352.app.workbuddy.host/onebox-latest.apk?sharecode=WSG3XLICIJ', // 固定文件名：每次发版只需覆盖下载页的 onebox-latest.apk，无需改这里
   note: '修复历史分页/进入闪屏/表情退格，新增在线更新',
   force: false,                     // true = 强更（用户不能跳过）
 };
