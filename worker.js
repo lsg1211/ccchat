@@ -19,11 +19,11 @@ const now = () => Date.now();
  *       且签名必须与当前安装包一致（都用同一个 debug keystore），否则装不上。
  */
 const APP_UPDATE = {
-  versionCode: 164,                 // 比客户端内建版本大即提示更新（客户端本次发版也是 164）
-  versionName: '1.0.0-v26',         // 展示给用户的版本号
+  versionCode: 165,                 // 比客户端内建版本大即提示更新（客户端本次发版也是 165）
+  versionName: '1.0.0-v27',         // 展示给用户的版本号
   apkUrl: 'https://aad12d092ed957352.app.workbuddy.host/onebox-latest.apk?sharecode=WSG3XLICIJ', // 固定文件名：每次发版只需覆盖下载页的 onebox-latest.apk，无需改这里
   versionJsonUrl: 'https://aad12d092ed957352.app.workbuddy.host/version.json?sharecode=WSG3XLICIJ', // 版本配置实时从这里读：以后发版改 version.json 即可，worker 不用动
-  note: '微信式翻历史：上拉加载更早并锚定视口不跳，进去永远停在最新消息',
+  note: '修二次进入跳旧消息 + 移除极光 + 新设备同步语录/纪念日',
   force: false,                     // true = 强更（用户不能跳过）
 };
 
@@ -268,6 +268,24 @@ export class ChatRoom extends DurableObject {
         }
         return { id: r.id, nick: r.nick, color: r.color, av: r.av || '', uid: r.uid || '', kind: r.kind, content: r.content, ts: r.ts, quote: q };
       });
+
+    // 语录/纪念日同步：上面的 history 为免占位排除了 ticker/anniv，导致新设备
+    // （模拟器/换手机/重装）连上时拿不到最新语录和纪念日。这里把每种的最新一条
+    // 额外追加到 history 末尾下发——客户端 History 分支已有解析逻辑，会提取并应用，
+    // 且不会把它们显示成聊天气泡。只追加每种最新一条（按 ts 倒序，seen 去重）。
+    const syncCfg = this.sql.exec(
+      "SELECT kind, content, ts FROM messages WHERE kind IN ('ticker','anniv') ORDER BY ts DESC LIMIT 40"
+    ).toArray();
+    const seenCfg = new Set();
+    for (const r of syncCfg) {
+      if (!r.content || seenCfg.has(r.kind)) continue;
+      seenCfg.add(r.kind);
+      history.push({
+        id: 'sync_' + r.kind + '_' + r.ts,
+        nick: '', color: '', av: '', uid: '',
+        kind: r.kind, content: r.content, ts: r.ts, quote: null
+      });
+    }
     server.send(JSON.stringify({ type: 'history', messages: history }));
 
     // 系统欢迎消息（只推送，不入库，避免每次连接都刷屏）
