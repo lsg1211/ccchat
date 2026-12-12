@@ -19,10 +19,10 @@ const now = () => Date.now();
  *       且签名必须与当前安装包一致（都用同一个 debug keystore），否则装不上。
  */
 const APP_UPDATE = {
-  versionCode: 160,                 // 比客户端内建版本大即提示更新（客户端本次发版也是 160）
-  versionName: '1.0.0-v22',         // 展示给用户的版本号
+  versionCode: 161,                 // 比客户端内建版本大即提示更新（客户端本次发版也是 161）
+  versionName: '1.0.0-v23',         // 展示给用户的版本号
   apkUrl: 'https://aad12d092ed957352.app.workbuddy.host/onebox-latest.apk?sharecode=WSG3XLICIJ', // 固定文件名：每次发版只需覆盖下载页的 onebox-latest.apk，无需改这里
-  note: '修复进入聊天页几秒后闪到旧消息的问题；历史分页/在线更新已可用',
+  note: '修复进入聊天页几秒后闪到旧消息的问题（等列表布局完成后再定位到底）',
   force: false,                     // true = 强更（用户不能跳过）
 };
 
