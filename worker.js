@@ -234,12 +234,12 @@ export class ChatRoom extends DurableObject {
       });
     }
 
-    // 内部管理端点：一次性清理旧僵尸连接（由顶层 /api/admin/kick-legacy 转发）
+    // 内部管理端点：强制清理旧僵尸连接（由顶层 /api/admin/kick-legacy 转发）
     if (url.pathname === '/_admin/kick-legacy') {
       if (url.searchParams.get('token') !== 'ob-kick-7f3a9c') {
         return new Response(JSON.stringify({ ok: false }), { status: 403, headers: { 'Content-Type': 'application/json' } });
       }
-      const kicked = await this.cleanupLegacyOnce();
+      const kicked = await this.forceKickLegacy();
       const members = this.ctx.getWebSockets().filter(ws => this.isAlive(ws)).map(ws => {
         const a = ws.deserializeAttachment() || {};
         return { nick: a.nick || '匿名', uid: a.uid || '', cid: a.cid || '' };
@@ -729,6 +729,27 @@ export class ChatRoom extends DurableObject {
         const a = ws.deserializeAttachment() || {};
         if (a.heartbeat) continue;        // 新版心跳连接：保留
         ws.close(1000, 'legacy cleanup'); // 旧连接：踢下线，对方会看到离线
+        kicked++;
+      } catch (e) {}
+    }
+    if (kicked) this.broadcastPresence();
+    return kicked;
+  }
+
+  /* 强制清理旧连接（管理端点专用，绕过一次性标记）：
+   * 休眠中的旧连接 ws.close() 未必即时断开，所以直接把 attachment 改成 heartbeat=true +
+   * lastSeen=0，isAlive 立刻判离线 → presence 马上不再显示（对方看不到在线），
+   * 再由 alarm/sweepStale 兜底真正 close。只对从未发过心跳的老连接动手，
+   * 新版心跳连接保留；管理端点只调用一次，不反复误伤老包重连用户。 */
+  async forceKickLegacy() {
+    let kicked = 0;
+    for (const ws of this.ctx.getWebSockets()) {
+      try {
+        const a = ws.deserializeAttachment() || {};
+        if (a.heartbeat) continue;          // 新版心跳连接：保留
+        a.heartbeat = true; a.lastSeen = 0; // 立即判离线，presence 不再显示
+        ws.serializeAttachment(a);
+        try { ws.close(1000, 'legacy force cleanup'); } catch (e) {}
         kicked++;
       } catch (e) {}
     }
