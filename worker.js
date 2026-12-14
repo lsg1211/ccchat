@@ -261,7 +261,14 @@ export class ChatRoom extends DurableObject {
       const rwRows = await this.ctx.storage.list({ prefix: 'readwm:' });
       for (const [k, v] of rwRows) readWatermarks[k.slice('readwm:'.length)] = Number(v) || 0;
     } catch (e) {}
-    server.send(JSON.stringify({ type: 'self', cid, readWatermarks }));
+    // 权威语录/纪念日配置：随 self 下发，任何手机重连都能拿到服务端最新配置，
+    // 不依赖「history 只追加一条」也不依赖两台手机系统时间同步。
+    let annivConfig = null, tickerConfig = null;
+    try {
+      annivConfig = await this.ctx.storage.get('cfg:anniv') || null;
+      tickerConfig = await this.ctx.storage.get('cfg:ticker') || null;
+    } catch (e) {}
+    server.send(JSON.stringify({ type: 'self', cid, readWatermarks, annivConfig, tickerConfig }));
 
     // 向新连接推送历史
     // 取最近 500 条真实聊天消息：排除 read/ticker/anniv 同步消息（避免占位挤掉聊天），
@@ -505,6 +512,11 @@ export class ChatRoom extends DurableObject {
       'INSERT INTO messages(id,nick,color,av,uid,kind,content,ts,quote) VALUES(?,?,?,?,?,?,?,?,?)',
       msg.id, msg.nick, msg.color, msg.av, msg.uid, msg.kind, msg.content, msg.ts, quote ? JSON.stringify(quote) : null
     );
+    // 语录/纪念日权威配置持久化：后写生效（按服务端入库顺序，不依赖手机本地时间）。
+    // 随 self 下发，解决两台手机时间不同步时「设置不同步/被判为旧消息忽略」的问题。
+    if (kind === 'anniv' || kind === 'ticker') {
+      try { await this.ctx.storage.put('cfg:' + kind, content); } catch (e) {}
+    }
     // 已读回执持久化：read 的 content 是发送者读到的对方消息最大 ts，
     // 按发送者 uid 存水位（取最大）；对端上线后由 self.readWatermarks 补算已读。
     if (kind === 'read' && msgUid) {
