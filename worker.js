@@ -19,10 +19,11 @@ const now = () => Date.now();
  *       且签名必须与当前安装包一致（都用同一个 debug keystore），否则装不上。
  */
 const APP_UPDATE = {
-  versionCode: 162,                 // 比客户端内建版本大即提示更新（客户端本次发版也是 162）
-  versionName: '1.0.0-v24',         // 展示给用户的版本号
+  versionCode: 171,                 // 比客户端内建版本大即提示更新（客户端本次发版也是 171）
+  versionName: '1.0.3',             // 展示给用户的版本号（新规则：1.0.1…1.0.9→1.1.0，不出现 1.0.10）
   apkUrl: 'https://aad12d092ed957352.app.workbuddy.host/onebox-latest.apk?sharecode=WSG3XLICIJ', // 固定文件名：每次发版只需覆盖下载页的 onebox-latest.apk，无需改这里
-  note: '彻底修复进聊天页停在旧消息：列表初始即定位最新消息，页面不再滚动',
+  versionJsonUrl: 'https://aad12d092ed957352.app.workbuddy.host/version.json?sharecode=WSG3XLICIJ', // 版本配置实时从这里读：以后发版改 version.json 即可，worker 不用动
+  note: '修复列表反转后时间分隔线跑到气泡下方的问题，时间回到气泡上方（微信式）',
   force: false,                     // true = 强更（用户不能跳过）
 };
 
@@ -103,7 +104,7 @@ export class ChatRoom extends DurableObject {
         ts INTEGER NOT NULL
       )
     `);
-    // ts 索引：history / history_before 都按 ts 倒序取，避免每次连接全表扫描（rows_read 爆额度）
+    // ts 索引：history / history_before 按 ts 倒序取，避免每次连接全表扫描（rows_read 爆额度）
     try { this.sql.exec('CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(ts)'); } catch {}
   }
 
@@ -253,11 +254,19 @@ export class ChatRoom extends DurableObject {
     // cid：每次连接的唯一标识，通话信令按 cid 精确路由，避免重名冲突
     const cid = uid().replace(/-/g, '').slice(0, 12);
     server.serializeAttachment({ nick, color, av, uid: clientUid, cid, locked, joinedAt: now() });
-    server.send(JSON.stringify({ type: 'self', cid }));
+    // 已读水位持久化：把每个 uid 读到的最大 ts 随 self 下发，
+    // 让对端上线后补算"我发的消息是否已读"（read 回执不进 history，实时广播会错过）
+    let readWatermarks = {};
+    try {
+      const rwRows = await this.ctx.storage.list({ prefix: 'readwm:' });
+      for (const [k, v] of rwRows) readWatermarks[k.slice('readwm:'.length)] = Number(v) || 0;
+    } catch (e) {}
+    server.send(JSON.stringify({ type: 'self', cid, readWatermarks }));
 
     // 向新连接推送历史
-    // 轮询器（后台闹钟，分钟级）只需判断"有没有新消息"，只回最新 1 条即可；
-    // 真人客户端仍回最近 500 条。配合 ts 索引，单次读取从「全表扫描」降到 1~500 行。
+    // 取最近 500 条真实聊天消息：排除 read/ticker/anniv 同步消息（避免占位挤掉聊天），
+    // 先按时间倒序取最新，再反转回正序，保证重进聊天时新消息不会因截断而丢失
+    // 轮询器（后台闹钟）只需判断有无新消息，只回最新 1 条；真人仍回最近 500 条。
     const isPoller = nick === '轮询器';
     const historyLimit = isPoller ? 1 : 500;
     const history = this.sql.exec(
@@ -274,6 +283,24 @@ export class ChatRoom extends DurableObject {
         }
         return { id: r.id, nick: r.nick, color: r.color, av: r.av || '', uid: r.uid || '', kind: r.kind, content: r.content, ts: r.ts, quote: q };
       });
+
+    // 语录/纪念日同步：上面的 history 为免占位排除了 ticker/anniv，导致新设备
+    // （模拟器/换手机/重装）连上时拿不到最新语录和纪念日。这里把每种的最新一条
+    // 额外追加到 history 末尾下发——客户端 History 分支已有解析逻辑，会提取并应用，
+    // 且不会把它们显示成聊天气泡。只追加每种最新一条（按 ts 倒序，seen 去重）。
+    const syncCfg = this.sql.exec(
+      "SELECT kind, content, ts FROM messages WHERE kind IN ('ticker','anniv') ORDER BY ts DESC LIMIT 40"
+    ).toArray();
+    const seenCfg = new Set();
+    for (const r of syncCfg) {
+      if (!r.content || seenCfg.has(r.kind)) continue;
+      seenCfg.add(r.kind);
+      history.push({
+        id: 'sync_' + r.kind + '_' + r.ts,
+        nick: '', color: '', av: '', uid: '',
+        kind: r.kind, content: r.content, ts: r.ts, quote: null
+      });
+    }
     server.send(JSON.stringify({ type: 'history', messages: history }));
 
     // 系统欢迎消息（只推送，不入库，避免每次连接都刷屏）
@@ -464,7 +491,9 @@ export class ChatRoom extends DurableObject {
         id: String(data.quote.id || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40),
         nick: String(data.quote.nick || '').slice(0, 20),
         kind: String(data.quote.kind || 'text').slice(0, 20),
-        content: serialize(data.quote.content).slice(0, 200)
+        content: serialize(data.quote.content).slice(0, 200),
+        // 引用图片的 file id：引用条缩略图 + 点击看大图用
+        imgId: String(data.quote.imgId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40)
       };
     }
     const av = String(who.locked ? (who.av || '') : (data.avatar || who.av || '')).slice(0, 16);
@@ -476,6 +505,16 @@ export class ChatRoom extends DurableObject {
       'INSERT INTO messages(id,nick,color,av,uid,kind,content,ts,quote) VALUES(?,?,?,?,?,?,?,?,?)',
       msg.id, msg.nick, msg.color, msg.av, msg.uid, msg.kind, msg.content, msg.ts, quote ? JSON.stringify(quote) : null
     );
+    // 已读回执持久化：read 的 content 是发送者读到的对方消息最大 ts，
+    // 按发送者 uid 存水位（取最大）；对端上线后由 self.readWatermarks 补算已读。
+    if (kind === 'read' && msgUid) {
+      try {
+        const ts = Number(content) || 0;
+        const key = 'readwm:' + msgUid;
+        const prev = Number(await this.ctx.storage.get(key)) || 0;
+        if (ts > prev) await this.ctx.storage.put(key, ts);
+      } catch (e) {}
+    }
     // 广播给所有人（含发送者，前端按 id 去重）
     this.broadcast({ type: 'message', message: msg });
 
@@ -636,7 +675,26 @@ export default {
     }
 
     // 在线更新：版本检查（客户端启动请求；同时兼容 version.json 的取法）
+    // 优先实时读下载页的 version.json（带 sharecode），读到什么版本就下发什么版本——
+    // 以后发版只需覆盖下载页的 version.json 和安装包，无需再改 worker、无需重新部署。
+    // 读取失败（网络抖动/CDN 未刷新）时回退到下面的内嵌 APP_UPDATE 常量，保证更新不中断。
     if (url.pathname === '/api/version' || url.pathname === '/version.json') {
+      try {
+        const vr = await fetch(APP_UPDATE.versionJsonUrl + '&_t=' + Date.now(), { cf: { cacheTtl: 0 } });
+        if (vr.ok) {
+          const v = await vr.json();
+          if (v && Number.isInteger(v.versionCode)) {
+            return json({
+              ok: true,
+              versionCode: v.versionCode,
+              versionName: v.versionName || APP_UPDATE.versionName,
+              apkUrl: v.apkUrl || APP_UPDATE.apkUrl,
+              note: v.note || APP_UPDATE.note,
+              force: !!v.force,
+            });
+          }
+        }
+      } catch (e) { /* 读不到就走下面的回退 */ }
       return json({
         ok: true,
         versionCode: APP_UPDATE.versionCode,
