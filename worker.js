@@ -15,6 +15,10 @@ const now = () => Date.now();
  * 旧客户端（没发过心跳）一律保持在线，避免部署过渡期把线上用户误判离线。 */
 const HEARTBEAT_TIMEOUT = 90_000;
 const SWEEP_INTERVAL = 30_000;
+/* 一次性旧僵尸清理：部署前遗留的旧连接（heartbeat=false）按兼容规则一直当在线，
+ * 且那台设备已关闭不会再重连，只能服务端主动踢。升级后首次心跳或管理端点触发，
+ * 踢掉所有无心跳连接；storage 标记保证全局只清一次，避免反复误伤老包活跃用户。 */
+const ZOMBIE_KICK_TOKEN = 'ob-kick-7f3a9c';
 
 /* ==================== 在线更新配置 ====================
  * 客户端启动时会请求 /api/version，用这里的 versionCode 与其内建版本比对，
@@ -230,6 +234,21 @@ export class ChatRoom extends DurableObject {
       });
     }
 
+    // 内部管理端点：一次性清理旧僵尸连接（由顶层 /api/admin/kick-legacy 转发）
+    if (url.pathname === '/_admin/kick-legacy') {
+      if (url.searchParams.get('token') !== 'ob-kick-7f3a9c') {
+        return new Response(JSON.stringify({ ok: false }), { status: 403, headers: { 'Content-Type': 'application/json' } });
+      }
+      const kicked = await this.cleanupLegacyOnce();
+      const members = this.ctx.getWebSockets().filter(ws => this.isAlive(ws)).map(ws => {
+        const a = ws.deserializeAttachment() || {};
+        return { nick: a.nick || '匿名', uid: a.uid || '', cid: a.cid || '' };
+      });
+      return new Response(JSON.stringify({ ok: true, kicked, remaining: members.length, members }), {
+        headers: { 'Content-Type': 'application/json' }
+      });
+    }
+
     if (request.headers.get('Upgrade') !== 'websocket') {
       return new Response('Expected websocket', { status: 426 });
     }
@@ -344,6 +363,9 @@ export class ChatRoom extends DurableObject {
         a.heartbeat = true; a.lastSeen = now();
         ws.serializeAttachment(a);
       } catch (e) {}
+      // 首次心跳：顺带触发一次性旧僵尸清理（内部幂等，storage 标记保证只清一次）。
+      // 这样升级后的手机一连上来，部署前遗留的旧连接就会被自动踢下线。
+      try { this.cleanupLegacyOnce(); } catch (e) {}
       return;
     }
     // 任何真实消息也刷新活跃时间（活跃用户不会被误判离线）
@@ -691,6 +713,29 @@ export class ChatRoom extends DurableObject {
     if (changed) this.broadcastPresence();
   }
 
+  /* 一次性清理部署前遗留的旧僵尸连接（heartbeat=false）。
+   * 触发：新版首次心跳，或管理端点。storage 标记保证全局只执行一次，
+   * 避免反复误伤仍在用老包、但已重连的活跃用户（他们重连后会重新注册为在线）。 */
+  async cleanupLegacyOnce() {
+    if (this._legacyKicked) return 0;
+    this._legacyKicked = true; // 进程内先占位，防并发重复
+    try {
+      if (await this.ctx.storage.get('legacyKicked:v1')) return 0;
+      await this.ctx.storage.put('legacyKicked:v1', now());
+    } catch (e) {}
+    let kicked = 0;
+    for (const ws of this.ctx.getWebSockets()) {
+      try {
+        const a = ws.deserializeAttachment() || {};
+        if (a.heartbeat) continue;        // 新版心跳连接：保留
+        ws.close(1000, 'legacy cleanup'); // 旧连接：踢下线，对方会看到离线
+        kicked++;
+      } catch (e) {}
+    }
+    if (kicked) this.broadcastPresence();
+    return kicked;
+  }
+
   /* DO alarm 回调：清理僵尸；只要还有连接就续排闹钟，空房间停止以省额度 */
   async alarm() {
     try { await this.sweepStale(); } catch (e) {}
@@ -753,6 +798,16 @@ export default {
     // 健康检查
     if (url.pathname === '/api/health') {
       return json({ ok: true, service: 'bianqian-private-chat', ts: now() });
+    }
+
+    // 管理端点：一次性清理部署前遗留的旧僵尸连接（需带 token）
+    if (url.pathname === '/api/admin/kick-legacy') {
+      if (url.searchParams.get('token') !== ZOMBIE_KICK_TOKEN) {
+        return json({ ok: false, error: 'forbidden' }, 403);
+      }
+      const stub = env.CHAT_ROOM.get(env.CHAT_ROOM.idFromName('global'));
+      const r = await stub.fetch(new Request('https://internal/_admin/kick-legacy?token=' + ZOMBIE_KICK_TOKEN));
+      return new Response(r.body, { status: r.status, headers: { 'Content-Type': 'application/json' } });
     }
 
     // 在线更新：版本检查（客户端启动请求；同时兼容 version.json 的取法）
