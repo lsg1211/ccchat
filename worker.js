@@ -10,6 +10,11 @@ import { DurableObject } from 'cloudflare:workers';
 
 const uid = () => crypto.randomUUID();
 const now = () => Date.now();
+/* 在线活跃心跳：客户端每 25 秒发一次 {type:'ping',hb:true}，服务端记录最后活跃时间；
+ * 超过 90 秒没活动的新连接判定离线，alarm 每 30 秒扫描并清理僵尸连接。
+ * 旧客户端（没发过心跳）一律保持在线，避免部署过渡期把线上用户误判离线。 */
+const HEARTBEAT_TIMEOUT = 90_000;
+const SWEEP_INTERVAL = 30_000;
 
 /* ==================== 在线更新配置 ====================
  * 客户端启动时会请求 /api/version，用这里的 versionCode 与其内建版本比对，
@@ -216,7 +221,7 @@ export class ChatRoom extends DurableObject {
 
     // 内部 HTTP 查询在线人数
     if (url.pathname === '/presence') {
-      const members = this.ctx.getWebSockets().map(ws => {
+      const members = this.ctx.getWebSockets().filter(ws => this.isAlive(ws)).map(ws => {
         const a = ws.deserializeAttachment() || {};
         return { nick: a.nick || '匿名', color: a.color || '#6a8caf', av: a.av || '', uid: a.uid || '', cid: a.cid || '' };
       });
@@ -253,7 +258,11 @@ export class ChatRoom extends DurableObject {
     this.ctx.acceptWebSocket(server);
     // cid：每次连接的唯一标识，通话信令按 cid 精确路由，避免重名冲突
     const cid = uid().replace(/-/g, '').slice(0, 12);
-    server.serializeAttachment({ nick, color, av, uid: clientUid, cid, locked, joinedAt: now() });
+    // 在线活跃判定：lastSeen=最后活动时间；heartbeat=false 表示旧客户端（没发过心跳），
+    // 这类连接不参与超时清理，保证部署过渡期线上老包用户不会被误判离线。
+    server.serializeAttachment({ nick, color, av, uid: clientUid, cid, locked, joinedAt: now(), lastSeen: now(), heartbeat: false });
+    // 启动僵尸连接清理闹钟（幂等：已有则不重复排）
+    this.ensureSweepAlarm();
     // 已读水位持久化：把每个 uid 读到的最大 ts 随 self 下发，
     // 让对端上线后补算"我发的消息是否已读"（read 回执不进 history，实时广播会错过）
     let readWatermarks = {};
@@ -325,6 +334,24 @@ export class ChatRoom extends DurableObject {
     let data;
     try { data = JSON.parse(raw); } catch { return; }
     const who = ws.deserializeAttachment() || { nick: '匿名', color: '#6a8caf' };
+
+    // 在线活跃心跳：客户端每 25 秒发 {type:'ping',hb:true}。收到即视为活跃，
+    // 并把该连接标记为"新版心跳客户端"，此后才参与超时清理（兼容未升级的旧包）。
+    // 心跳不入库、不广播、不回包，几乎零额度开销。
+    if (data?.type === 'ping') {
+      try {
+        const a = ws.deserializeAttachment() || {};
+        a.heartbeat = true; a.lastSeen = now();
+        ws.serializeAttachment(a);
+      } catch (e) {}
+      return;
+    }
+    // 任何真实消息也刷新活跃时间（活跃用户不会被误判离线）
+    try {
+      const a = ws.deserializeAttachment() || {};
+      a.lastSeen = now();
+      ws.serializeAttachment(a);
+    } catch (e) {}
 
     // 上拉加载更早历史：客户端带上当前最早一条的 ts，返回它之前的 PAGE 条真实消息。
     // 只回给请求的这条连接，不广播、不入库。hasMore 表示前面是否还有更多。
@@ -546,9 +573,10 @@ export class ChatRoom extends DurableObject {
     try {
       // 历史出现过的昵称（去重）
       const rows = this.sql.exec('SELECT DISTINCT nick FROM messages').toArray();
-      // 当前在线的昵称
+      // 当前在线的昵称（只算活跃连接，僵尸连接当作离线，通知照常推送）
       const online = new Set();
       for (const ws of this.ctx.getWebSockets()) {
+        if (!this.isAlive(ws)) continue;
         const a = ws.deserializeAttachment() || {};
         if (a.nick) online.add(a.nick);
       }
@@ -631,9 +659,50 @@ export class ChatRoom extends DurableObject {
     }
   }
 
-  /* 广播在线成员 */
+  /* 连接是否算"在线"：
+   *  - 未发过心跳的旧客户端（heartbeat=false）：一律视为在线，兼容线上老包；
+   *  - 新版心跳客户端：距最后活跃超过 90 秒则视为离线（僵尸连接）。 */
+  isAlive(ws) {
+    try {
+      const a = ws.deserializeAttachment() || {};
+      if (!a.heartbeat) return true; // 老客户端，不参与超时判定
+      return (now() - (a.lastSeen || 0)) < HEARTBEAT_TIMEOUT;
+    } catch (e) { return true; }
+  }
+
+  /* 幂等启动清理闹钟：每 SWEEP_INTERVAL 秒扫描一次僵尸连接 */
+  ensureSweepAlarm() {
+    try { this.ctx.storage.setAlarm(now() + SWEEP_INTERVAL).catch(() => {}); } catch (e) {}
+  }
+
+  /* 定时清理：关掉超时的新版心跳连接（会触发 webSocketClose → 广播离线 + presence） */
+  async sweepStale() {
+    let changed = false;
+    for (const ws of this.ctx.getWebSockets()) {
+      if (this.isAlive(ws)) continue;
+      try {
+        const a = ws.deserializeAttachment() || {};
+        if (!a.heartbeat) continue; // 双保险：老连接永不清理
+        a.lastSeen = 0;
+        ws.close(1000, 'heartbeat timeout');
+        changed = true;
+      } catch (e) {}
+    }
+    if (changed) this.broadcastPresence();
+  }
+
+  /* DO alarm 回调：清理僵尸；只要还有连接就续排闹钟，空房间停止以省额度 */
+  async alarm() {
+    try { await this.sweepStale(); } catch (e) {}
+    // 清理后若已无任何连接，不再续排；下次有客户端连入时 ensureSweepAlarm 会重新拉起
+    if (this.ctx.getWebSockets().length > 0) {
+      try { this.ctx.storage.setAlarm(now() + SWEEP_INTERVAL).catch(() => {}); } catch (e) {}
+    }
+  }
+
+  /* 广播在线成员（只广播活跃连接） */
   broadcastPresence() {
-    const members = this.ctx.getWebSockets().map(ws => {
+    const members = this.ctx.getWebSockets().filter(ws => this.isAlive(ws)).map(ws => {
       const a = ws.deserializeAttachment() || {};
       return { nick: a.nick || '匿名', color: a.color || '#6a8caf', av: a.av || '', uid: a.uid || '', cid: a.cid || '' };
     });
