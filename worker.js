@@ -301,9 +301,10 @@ export class ChatRoom extends DurableObject {
     // 向新连接推送历史
     // 取最近 500 条真实聊天消息：排除 read/ticker/anniv 同步消息（避免占位挤掉聊天），
     // 先按时间倒序取最新，再反转回正序，保证重进聊天时新消息不会因截断而丢失
-    // 轮询器（后台闹钟）只需判断有无新消息，只回最新 1 条；真人仍回最近 500 条。
+    // 轮询器（后台闹钟）回最近 20 条：只回 1 条时若恰好是同步/自己发的消息会漏提醒，
+    // 且那条时间戳写进游标会吞掉朋友真正的新消息；20 条足够覆盖且额度开销可忽略。真人仍回最近 500 条。
     const isPoller = nick === '轮询器';
-    const historyLimit = isPoller ? 1 : 500;
+    const historyLimit = isPoller ? 20 : 500;
     const history = this.sql.exec(
       "SELECT * FROM messages WHERE kind NOT IN ('read','ticker','anniv') ORDER BY ts DESC LIMIT ?",
       historyLimit
