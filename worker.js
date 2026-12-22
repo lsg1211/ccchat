@@ -291,22 +291,24 @@ export class ChatRoom extends DurableObject {
     } catch (e) {}
     // 权威语录/纪念日配置：随 self 下发，任何手机重连都能拿到服务端最新配置，
     // 不依赖「history 只追加一条」也不依赖两台手机系统时间同步。
-    let annivConfig = null, tickerConfig = null;
+    let annivConfig = null, tickerConfig = null, birthdayConfig = null, moodConfig = null;
     try {
       annivConfig = await this.ctx.storage.get('cfg:anniv') || null;
       tickerConfig = await this.ctx.storage.get('cfg:ticker') || null;
+      birthdayConfig = await this.ctx.storage.get('cfg:birthday') || null;
+      moodConfig = await this.ctx.storage.get('cfg:mood') || null;
     } catch (e) {}
-    server.send(JSON.stringify({ type: 'self', cid, readWatermarks, annivConfig, tickerConfig }));
+    server.send(JSON.stringify({ type: 'self', cid, readWatermarks, annivConfig, tickerConfig, birthdayConfig, moodConfig }));
 
     // 向新连接推送历史
-    // 取最近 500 条真实聊天消息：排除 read/ticker/anniv 同步消息（避免占位挤掉聊天），
+    // 取最近 500 条真实聊天消息：排除 read/ticker/anniv/birthday/mood 同步消息（避免占位挤掉聊天），
     // 先按时间倒序取最新，再反转回正序，保证重进聊天时新消息不会因截断而丢失
     // 轮询器（后台闹钟）回最近 20 条：只回 1 条时若恰好是同步/自己发的消息会漏提醒，
     // 且那条时间戳写进游标会吞掉朋友真正的新消息；20 条足够覆盖且额度开销可忽略。真人仍回最近 500 条。
     const isPoller = nick === '轮询器';
     const historyLimit = isPoller ? 20 : 500;
     const history = this.sql.exec(
-      "SELECT * FROM messages WHERE kind NOT IN ('read','ticker','anniv') ORDER BY ts DESC LIMIT ?",
+      "SELECT * FROM messages WHERE kind NOT IN ('read','ticker','anniv','birthday','mood') ORDER BY ts DESC LIMIT ?",
       historyLimit
     ).toArray()
       .reverse()
@@ -320,12 +322,12 @@ export class ChatRoom extends DurableObject {
         return { id: r.id, nick: r.nick, color: r.color, av: r.av || '', uid: r.uid || '', kind: r.kind, content: r.content, ts: r.ts, quote: q };
       });
 
-    // 语录/纪念日同步：上面的 history 为免占位排除了 ticker/anniv，导致新设备
+    // 语录/纪念日/生日/心情同步：上面的 history 为免占位排除了这些同步消息，导致新设备
     // （模拟器/换手机/重装）连上时拿不到最新语录和纪念日。这里把每种的最新一条
     // 额外追加到 history 末尾下发——客户端 History 分支已有解析逻辑，会提取并应用，
     // 且不会把它们显示成聊天气泡。只追加每种最新一条（按 ts 倒序，seen 去重）。
     const syncCfg = this.sql.exec(
-      "SELECT kind, content, ts FROM messages WHERE kind IN ('ticker','anniv') ORDER BY ts DESC LIMIT 40"
+      "SELECT kind, content, ts FROM messages WHERE kind IN ('ticker','anniv','birthday','mood') ORDER BY ts DESC LIMIT 80"
     ).toArray();
     const seenCfg = new Set();
     for (const r of syncCfg) {
@@ -383,7 +385,7 @@ export class ChatRoom extends DurableObject {
       const PAGE = 500;
       // 取 before 之前的、按时间倒序的 PAGE 条（多取 1 条判断 hasMore）
       const rows = this.sql.exec(
-        "SELECT * FROM messages WHERE kind NOT IN ('read','ticker','anniv') AND ts < ? ORDER BY ts DESC LIMIT ?",
+        "SELECT * FROM messages WHERE kind NOT IN ('read','ticker','anniv','birthday','mood') AND ts < ? ORDER BY ts DESC LIMIT ?",
         before, PAGE + 1
       ).toArray();
       const hasMore = rows.length > PAGE;
@@ -562,10 +564,24 @@ export class ChatRoom extends DurableObject {
       'INSERT INTO messages(id,nick,color,av,uid,kind,content,ts,quote) VALUES(?,?,?,?,?,?,?,?,?)',
       msg.id, msg.nick, msg.color, msg.av, msg.uid, msg.kind, msg.content, msg.ts, quote ? JSON.stringify(quote) : null
     );
-    // 语录/纪念日权威配置持久化：后写生效（按服务端入库顺序，不依赖手机本地时间）。
+    // 语录/纪念日/生日权威配置持久化：后写生效（按服务端入库顺序，不依赖手机本地时间）。
     // 随 self 下发，解决两台手机时间不同步时「设置不同步/被判为旧消息忽略」的问题。
-    if (kind === 'anniv' || kind === 'ticker') {
+    if (kind === 'anniv' || kind === 'ticker' || kind === 'birthday') {
       try { await this.ctx.storage.put('cfg:' + kind, content); } catch (e) {}
+    }
+    // 每日心情：按 uid 合并保存（两人各写各的，互不覆盖），随 self 下发保证重连必达
+    if (kind === 'mood') {
+      try {
+        const m = JSON.parse(content);
+        const mu = String(m.uid || msgUid || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
+        if (mu) {
+          const key = 'cfg:mood';
+          const raw = await this.ctx.storage.get(key);
+          const prev = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
+          prev[mu] = { m: String(m.m || '').slice(0, 16), d: String(m.d || '').slice(0, 10), t: now() };
+          await this.ctx.storage.put(key, prev);
+        }
+      } catch (e) {}
     }
     // 已读回执持久化：read 的 content 是发送者读到的对方消息最大 ts，
     // 按发送者 uid 存水位（取最大）；对端上线后由 self.readWatermarks 补算已读。
@@ -582,7 +598,7 @@ export class ChatRoom extends DurableObject {
 
     // 离线成员走极光推送（固定文案，隐私不含内容）
     // 同步类消息（ticker 语录 / anniv 纪念日）不推通知，避免设置动作制造空通知
-    const SYNC_KINDS = new Set(['ticker', 'anniv', 'read']);
+    const SYNC_KINDS = new Set(['ticker', 'anniv', 'birthday', 'mood', 'read']);
     if (!SYNC_KINDS.has(kind)) {
       this.ctx.waitUntil(this.pushOfflineMembers(msg));
     }
