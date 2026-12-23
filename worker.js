@@ -291,14 +291,15 @@ export class ChatRoom extends DurableObject {
     } catch (e) {}
     // 权威语录/纪念日配置：随 self 下发，任何手机重连都能拿到服务端最新配置，
     // 不依赖「history 只追加一条」也不依赖两台手机系统时间同步。
-    let annivConfig = null, tickerConfig = null, birthdayConfig = null, moodConfig = null;
+    let annivConfig = null, tickerConfig = null, birthdayConfig = null, moodConfig = null, moodNoteConfig = null;
     try {
       annivConfig = await this.ctx.storage.get('cfg:anniv') || null;
       tickerConfig = await this.ctx.storage.get('cfg:ticker') || null;
       birthdayConfig = await this.ctx.storage.get('cfg:birthday') || null;
       moodConfig = await this.ctx.storage.get('cfg:mood') || null;
+      moodNoteConfig = await this.ctx.storage.get('cfg:moodnote') || null;
     } catch (e) {}
-    server.send(JSON.stringify({ type: 'self', cid, readWatermarks, annivConfig, tickerConfig, birthdayConfig, moodConfig }));
+    server.send(JSON.stringify({ type: 'self', cid, readWatermarks, annivConfig, tickerConfig, birthdayConfig, moodConfig, moodNoteConfig }));
 
     // 向新连接推送历史
     // 取最近 500 条真实聊天消息：排除 read/ticker/anniv/birthday/mood 同步消息（避免占位挤掉聊天），
@@ -308,7 +309,7 @@ export class ChatRoom extends DurableObject {
     const isPoller = nick === '轮询器';
     const historyLimit = isPoller ? 20 : 500;
     const history = this.sql.exec(
-      "SELECT * FROM messages WHERE kind NOT IN ('read','ticker','anniv','birthday','mood') ORDER BY ts DESC LIMIT ?",
+      "SELECT * FROM messages WHERE kind NOT IN ('read','ticker','anniv','birthday','mood','moodnote') ORDER BY ts DESC LIMIT ?",
       historyLimit
     ).toArray()
       .reverse()
@@ -385,7 +386,7 @@ export class ChatRoom extends DurableObject {
       const PAGE = 500;
       // 取 before 之前的、按时间倒序的 PAGE 条（多取 1 条判断 hasMore）
       const rows = this.sql.exec(
-        "SELECT * FROM messages WHERE kind NOT IN ('read','ticker','anniv','birthday','mood') AND ts < ? ORDER BY ts DESC LIMIT ?",
+        "SELECT * FROM messages WHERE kind NOT IN ('read','ticker','anniv','birthday','mood','moodnote') AND ts < ? ORDER BY ts DESC LIMIT ?",
         before, PAGE + 1
       ).toArray();
       const hasMore = rows.length > PAGE;
@@ -583,6 +584,25 @@ export class ChatRoom extends DurableObject {
         }
       } catch (e) {}
     }
+    // 心情评论（1.0.9）：按被评论者 uid 保存（每条心情只保留最新一条评论），随 self 下发
+    if (kind === 'moodnote') {
+      try {
+        const m = JSON.parse(content);
+        const to = String(m.to || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
+        if (to) {
+          const key = 'cfg:moodnote';
+          const raw = await this.ctx.storage.get(key);
+          const prev = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
+          prev[to] = {
+            n: String(m.n || '').slice(0, 60),
+            by: String(m.by || msgUid || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40),
+            d: String(m.d || '').slice(0, 10),
+            t: now()
+          };
+          await this.ctx.storage.put(key, prev);
+        }
+      } catch (e) {}
+    }
     // 已读回执持久化：read 的 content 是发送者读到的对方消息最大 ts，
     // 按发送者 uid 存水位（取最大）；对端上线后由 self.readWatermarks 补算已读。
     if (kind === 'read' && msgUid) {
@@ -598,7 +618,7 @@ export class ChatRoom extends DurableObject {
 
     // 离线成员走极光推送（固定文案，隐私不含内容）
     // 同步类消息（ticker 语录 / anniv 纪念日）不推通知，避免设置动作制造空通知
-    const SYNC_KINDS = new Set(['ticker', 'anniv', 'birthday', 'mood', 'read']);
+    const SYNC_KINDS = new Set(['ticker', 'anniv', 'birthday', 'mood', 'moodnote', 'read']);
     if (!SYNC_KINDS.has(kind)) {
       this.ctx.waitUntil(this.pushOfflineMembers(msg));
     }
