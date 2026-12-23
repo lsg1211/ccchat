@@ -1,5 +1,5 @@
 /**
- * 便签 · 隐私聊天 — Cloudflare Worker 后端
+ * 便签 · 隐私聊天 — Cloudflare Worker 后端（1.1.3：presence 附带正在玩的游戏）
  * 单一共享聊天室：两人（或多人）打开同一个网址即可实时聊天
  * - Durable Object 持有所有 WebSocket 连接（Hibernation 休眠省额度）
  * - SQLite 持久化消息历史；Durable Object storage 持久化图片/文件
@@ -227,7 +227,7 @@ export class ChatRoom extends DurableObject {
     if (url.pathname === '/presence') {
       const members = this.ctx.getWebSockets().filter(ws => this.isAlive(ws)).map(ws => {
         const a = ws.deserializeAttachment() || {};
-        return { nick: a.nick || '匿名', color: a.color || '#6a8caf', av: a.av || '', uid: a.uid || '', cid: a.cid || '' };
+        return { nick: a.nick || '匿名', color: a.color || '#6a8caf', av: a.av || '', uid: a.uid || '', cid: a.cid || '', game: a.game || '' };
       });
       return new Response(JSON.stringify({ count: members.length, members }), {
         headers: { 'Content-Type': 'application/json' }
@@ -242,7 +242,7 @@ export class ChatRoom extends DurableObject {
       const kicked = await this.forceKickLegacy();
       const members = this.ctx.getWebSockets().filter(ws => this.isAlive(ws)).map(ws => {
         const a = ws.deserializeAttachment() || {};
-        return { nick: a.nick || '匿名', uid: a.uid || '', cid: a.cid || '' };
+        return { nick: a.nick || '匿名', uid: a.uid || '', cid: a.cid || '', game: a.game || '' };
       });
       return new Response(JSON.stringify({ ok: true, kicked, remaining: members.length, members }), {
         headers: { 'Content-Type': 'application/json' }
@@ -378,6 +378,22 @@ export class ChatRoom extends DurableObject {
       a.lastSeen = now();
       ws.serializeAttachment(a);
     } catch (e) {}
+
+    // 1.1.3：游玩状态（正在玩哪款娱乐游戏）。只存在连接 attachment 里，不入库、不占消息、不推通知；
+    // 状态变化才重广播在线成员（presence），对方聊天页据此在今日心情下方显示「正在玩 X · 在线」。
+    // 退出游戏时客户端发空串清除；连接断开/进程被杀时连接消失，presence 自动不再包含它。
+    if (data?.type === 'activity') {
+      const game = String(data.game || '').slice(0, 20);
+      try {
+        const a = ws.deserializeAttachment() || {};
+        const prev = String(a.game || '');
+        a.game = game;
+        a.lastSeen = now();
+        ws.serializeAttachment(a);
+        if (prev !== game) this.broadcastPresence();
+      } catch (e) {}
+      return;
+    }
 
     // 上拉加载更早历史：客户端带上当前最早一条的 ts，返回它之前的 PAGE 条真实消息。
     // 只回给请求的这条连接，不广播、不入库。hasMore 表示前面是否还有更多。
@@ -807,7 +823,7 @@ export class ChatRoom extends DurableObject {
   broadcastPresence() {
     const members = this.ctx.getWebSockets().filter(ws => this.isAlive(ws)).map(ws => {
       const a = ws.deserializeAttachment() || {};
-      return { nick: a.nick || '匿名', color: a.color || '#6a8caf', av: a.av || '', uid: a.uid || '', cid: a.cid || '' };
+      return { nick: a.nick || '匿名', color: a.color || '#6a8caf', av: a.av || '', uid: a.uid || '', cid: a.cid || '', game: a.game || '' };
     });
     this.broadcast({ type: 'presence', members, count: members.length });
   }
