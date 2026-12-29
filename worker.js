@@ -291,15 +291,26 @@ export class ChatRoom extends DurableObject {
     } catch (e) {}
     // 权威语录/纪念日配置：随 self 下发，任何手机重连都能拿到服务端最新配置，
     // 不依赖「history 只追加一条」也不依赖两台手机系统时间同步。
-    let annivConfig = null, tickerConfig = null, birthdayConfig = null, moodConfig = null, moodNoteConfig = null;
+    let annivConfig = null, tickerConfig = null, wishesConfig = null, birthdayConfig = null, moodConfig = null, moodNoteConfig = null;
     try {
       annivConfig = await this.ctx.storage.get('cfg:anniv') || null;
       tickerConfig = await this.ctx.storage.get('cfg:ticker') || null;
+      wishesConfig = await this.ctx.storage.get('cfg:wishes') || null;
+      // 升级迁移：首次启用独立愿望存储时，从历史 ticker 消息里找回最近一条非空愿望清单，
+      // 这样此前被语录覆盖清空的条目可以自动恢复，不用重新许愿。
+      if (!wishesConfig) {
+        const rows = this.sql.exec("SELECT content FROM messages WHERE kind='ticker' ORDER BY ts DESC LIMIT 200").toArray();
+        for (const r of rows) {
+          let o = null; try { o = JSON.parse(r.content); } catch (e) {}
+          if (o && Array.isArray(o.wishes) && o.wishes.length > 0) { wishesConfig = r.content; break; }
+        }
+        if (wishesConfig) { try { await this.ctx.storage.put('cfg:wishes', wishesConfig); } catch (e) {} }
+      }
       birthdayConfig = await this.ctx.storage.get('cfg:birthday') || null;
       moodConfig = await this.ctx.storage.get('cfg:mood') || null;
       moodNoteConfig = await this.ctx.storage.get('cfg:moodnote') || null;
     } catch (e) {}
-    server.send(JSON.stringify({ type: 'self', cid, readWatermarks, annivConfig, tickerConfig, birthdayConfig, moodConfig, moodNoteConfig }));
+    server.send(JSON.stringify({ type: 'self', cid, readWatermarks, annivConfig, tickerConfig, wishesConfig, birthdayConfig, moodConfig, moodNoteConfig }));
 
     // 向新连接推送历史
     // 取最近 500 条真实聊天消息：排除 read/ticker/anniv/birthday/mood 同步消息（避免占位挤掉聊天），
@@ -585,6 +596,20 @@ export class ChatRoom extends DurableObject {
     // 随 self 下发，解决两台手机时间不同步时「设置不同步/被判为旧消息忽略」的问题。
     if (kind === 'anniv' || kind === 'ticker' || kind === 'birthday') {
       try { await this.ctx.storage.put('cfg:' + kind, content); } catch (e) {}
+      // 愿望清单独立持久化：
+      // 1.1.8~1.2.5 的老客户端改语录时会发出「wishes:[]」（把愿望清空），但不会带 wv；
+      // 只有带 wv>0 的新客户端，或明确携带非空 wishes 的消息才被视为愿望清单权威版本，
+      // 这样老客户端改语录不会清掉愿望，而主动删光最后一条愿望（wv>0 且 wishes:[]）依然生效。
+      if (kind === 'ticker') {
+        try {
+          const o = JSON.parse(content);
+          const authoritative = o && Number(o.wv) > 0 && Array.isArray(o.wishes);
+          const hasItems = o && Array.isArray(o.wishes) && o.wishes.length > 0;
+          if (authoritative || hasItems) {
+            await this.ctx.storage.put('cfg:wishes', content);
+          }
+        } catch (e) {}
+      }
     }
     // 每日心情：按 uid 合并保存（两人各写各的，互不覆盖），随 self 下发保证重连必达
     if (kind === 'mood') {
