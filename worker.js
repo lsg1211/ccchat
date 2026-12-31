@@ -1,9 +1,15 @@
 /**
- * 便签 · 隐私聊天 — Cloudflare Worker 后端（1.1.3：presence 附带正在玩的游戏）
+ * 便签 · 隐私聊天 — Cloudflare Worker 后端（1.1.5：轮询器极简通道，降 Durable Objects 每日额度消耗）
  * 单一共享聊天室：两人（或多人）打开同一个网址即可实时聊天
  * - Durable Object 持有所有 WebSocket 连接（Hibernation 休眠省额度）
  * - SQLite 持久化消息历史；Durable Object storage 持久化图片/文件
  * - Workers Free 永久免费：无需信用卡、无需自己的服务器
+ *
+ * 1.1.5 相对 1.1.4 仅三处（真人连接、聊天协议、配置存储完全不变）：
+ *   1) 「轮询器」连接只取 20 条历史，跳过 readwm/cfg 读取、self、欢迎、presence、
+ *      ensureSweepAlarm 与 80 行同步配置；轮询仍可保持 1 分钟一次；
+ *   2) ensureSweepAlarm 做成真幂等，不再被每次连接覆写闹钟；
+ *   3) 轮询器断开时不广播「已离线」/presence，避免打扰真人与多余遍历。
  */
 
 import { DurableObject } from 'cloudflare:workers';
@@ -225,7 +231,7 @@ export class ChatRoom extends DurableObject {
 
     // 内部 HTTP 查询在线人数
     if (url.pathname === '/presence') {
-      const members = this.ctx.getWebSockets().filter(ws => this.isAlive(ws)).map(ws => {
+      const members = this.ctx.getWebSockets().filter(ws => this.isHumanAlive(ws)).map(ws => {
         const a = ws.deserializeAttachment() || {};
         return { nick: a.nick || '匿名', color: a.color || '#6a8caf', av: a.av || '', uid: a.uid || '', cid: a.cid || '', game: a.game || '' };
       });
@@ -240,7 +246,7 @@ export class ChatRoom extends DurableObject {
         return new Response(JSON.stringify({ ok: false }), { status: 403, headers: { 'Content-Type': 'application/json' } });
       }
       const kicked = await this.forceKickLegacy();
-      const members = this.ctx.getWebSockets().filter(ws => this.isAlive(ws)).map(ws => {
+      const members = this.ctx.getWebSockets().filter(ws => this.isHumanAlive(ws)).map(ws => {
         const a = ws.deserializeAttachment() || {};
         return { nick: a.nick || '匿名', uid: a.uid || '', cid: a.cid || '', game: a.game || '' };
       });
@@ -279,8 +285,22 @@ export class ChatRoom extends DurableObject {
     const cid = uid().replace(/-/g, '').slice(0, 12);
     // 在线活跃判定：lastSeen=最后活动时间；heartbeat=false 表示旧客户端（没发过心跳），
     // 这类连接不参与超时清理，保证部署过渡期线上老包用户不会被误判离线。
-    server.serializeAttachment({ nick, color, av, uid: clientUid, cid, locked, joinedAt: now(), lastSeen: now(), heartbeat: false });
-    // 启动僵尸连接清理闹钟（幂等：已有则不重复排）
+    // 1.1.5：轮询器极简通道 —— 轮询仍保持 1 分钟，但每次连接只做「取 20 条历史」这一件事。
+    // 跳过已读水位/配置读取、self、欢迎、上线/presence 广播、ensureSweepAlarm、
+    // 同步配置查询，把单次轮询的 DO 存储操作从 ~10 次降到 0 次、行读从 100 行降到 20 行。
+    const isPoller = nick === '轮询器';
+    server.serializeAttachment({ nick, color, av, uid: clientUid, cid, locked, joinedAt: now(), lastSeen: now(), heartbeat: false, poller: isPoller });
+    if (isPoller) {
+      const pHistory = this.sql.exec(
+        "SELECT * FROM messages WHERE kind NOT IN ('read','ticker','anniv','birthday','mood','moodnote') ORDER BY ts DESC LIMIT 20"
+      ).toArray().reverse().map(r => ({
+        id: r.id, nick: r.nick, color: r.color, av: r.av || '', uid: r.uid || '',
+        kind: r.kind, content: r.content, ts: r.ts, quote: null
+      }));
+      server.send(JSON.stringify({ type: 'history', messages: pHistory }));
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    // 启动僵尸连接清理闹钟（1.1.5：真幂等，已有且不临近到期则不重复排）
     this.ensureSweepAlarm();
     // 已读水位持久化：把每个 uid 读到的最大 ts 随 self 下发，
     // 让对端上线后补算"我发的消息是否已读"（read 回执不进 history，实时广播会错过）
@@ -317,8 +337,8 @@ export class ChatRoom extends DurableObject {
     // 先按时间倒序取最新，再反转回正序，保证重进聊天时新消息不会因截断而丢失
     // 轮询器（后台闹钟）回最近 20 条：只回 1 条时若恰好是同步/自己发的消息会漏提醒，
     // 且那条时间戳写进游标会吞掉朋友真正的新消息；20 条足够覆盖且额度开销可忽略。真人仍回最近 500 条。
-    const isPoller = nick === '轮询器';
-    const historyLimit = isPoller ? 20 : 500;
+    // 轮询器已在上方走极简通道返回，这里只剩真人连接：固定取最近 500 条
+    const historyLimit = 500;
     const history = this.sql.exec(
       "SELECT * FROM messages WHERE kind NOT IN ('read','ticker','anniv','birthday','mood','moodnote') ORDER BY ts DESC LIMIT ?",
       historyLimit
@@ -742,6 +762,8 @@ export class ChatRoom extends DurableObject {
       if (code >= 1000 && code < 5000 && ![1004, 1005, 1006, 1015].includes(code)) ws.close(code, reason);
       else ws.close();
     } catch {}
+    // 1.1.5：轮询器每分钟开关一次，不广播「已离线」/presence，避免打扰真人与多余遍历
+    if (who.poller) return;
     this.broadcast({ type: 'system', text: `${who.nick} 已离线` });
     this.broadcastPresence();
   }
@@ -759,6 +781,15 @@ export class ChatRoom extends DurableObject {
     }
   }
 
+  /* 1.1.5：在线列表只算真人连接，排除极简通道的轮询器 */
+  isHumanAlive(ws) {
+    try {
+      const a = ws.deserializeAttachment() || {};
+      if (a.poller) return false;
+    } catch (e) {}
+    return this.isAlive(ws);
+  }
+
   /* 连接是否算"在线"：
    *  - 未发过心跳的旧客户端（heartbeat=false）：一律视为在线，兼容线上老包；
    *  - 新版心跳客户端：距最后活跃超过 90 秒则视为离线（僵尸连接）。 */
@@ -770,8 +801,11 @@ export class ChatRoom extends DurableObject {
     } catch (e) { return true; }
   }
 
-  /* 幂等启动清理闹钟：每 SWEEP_INTERVAL 秒扫描一次僵尸连接 */
+  /* 幂等启动清理闹钟：每 SWEEP_INTERVAL 秒扫描一次僵尸连接（1.1.5：真幂等，省 storage 写） */
   ensureSweepAlarm() {
+    const t = this._sweepAlarmAt || 0;
+    if (t > now() + 1000) return;
+    this._sweepAlarmAt = now() + SWEEP_INTERVAL;
     try { this.ctx.storage.setAlarm(now() + SWEEP_INTERVAL).catch(() => {}); } catch (e) {}
   }
 
@@ -840,13 +874,16 @@ export class ChatRoom extends DurableObject {
     try { await this.sweepStale(); } catch (e) {}
     // 清理后若已无任何连接，不再续排；下次有客户端连入时 ensureSweepAlarm 会重新拉起
     if (this.ctx.getWebSockets().length > 0) {
+      this._sweepAlarmAt = now() + SWEEP_INTERVAL;
       try { this.ctx.storage.setAlarm(now() + SWEEP_INTERVAL).catch(() => {}); } catch (e) {}
+    } else {
+      this._sweepAlarmAt = 0;
     }
   }
 
   /* 广播在线成员（只广播活跃连接） */
   broadcastPresence() {
-    const members = this.ctx.getWebSockets().filter(ws => this.isAlive(ws)).map(ws => {
+    const members = this.ctx.getWebSockets().filter(ws => this.isHumanAlive(ws)).map(ws => {
       const a = ws.deserializeAttachment() || {};
       return { nick: a.nick || '匿名', color: a.color || '#6a8caf', av: a.av || '', uid: a.uid || '', cid: a.cid || '', game: a.game || '' };
     });
