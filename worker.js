@@ -1,5 +1,5 @@
 /**
- * 便签 · 隐私聊天 — Cloudflare Worker 后端（1.1.5：轮询器极简通道，降 Durable Objects 每日额度消耗）
+ * 便签 · 隐私聊天 — Cloudflare Worker 后端（1.1.6：移除极光离线推送死代码，消除每条消息的全表扫描）
  * 单一共享聊天室：两人（或多人）打开同一个网址即可实时聊天
  * - Durable Object 持有所有 WebSocket 连接（Hibernation 休眠省额度）
  * - SQLite 持久化消息历史；Durable Object storage 持久化图片/文件
@@ -10,6 +10,11 @@
  *      ensureSweepAlarm 与 80 行同步配置；轮询仍可保持 1 分钟一次；
  *   2) ensureSweepAlarm 做成真幂等，不再被每次连接覆写闹钟；
  *   3) 轮询器断开时不广播「已离线」/presence，避免打扰真人与多余遍历。
+ *
+ * 1.1.6 相对 1.1.5 仅一处：极光推送早已关闭（jpushPush 直接 return），
+ *   但 pushOfflineMembers 仍对每条消息执行 SELECT DISTINCT nick FROM messages 全表扫描
+ *   （SQL 储存 21.87MB，无 nick 索引），成为每日 500 万行 SQL 读取上限被打满的主因。
+ *   现直接停调用并让函数体立即返回，功能零损失；轮询仍 1 分钟，真人逻辑完全不变。
  */
 
 import { DurableObject } from 'cloudflare:workers';
@@ -677,12 +682,9 @@ export class ChatRoom extends DurableObject {
     // 广播给所有人（含发送者，前端按 id 去重）
     this.broadcast({ type: 'message', message: msg });
 
-    // 离线成员走极光推送（固定文案，隐私不含内容）
-    // 同步类消息（ticker 语录 / anniv 纪念日）不推通知，避免设置动作制造空通知
-    const SYNC_KINDS = new Set(['ticker', 'anniv', 'birthday', 'mood', 'moodnote', 'read']);
-    if (!SYNC_KINDS.has(kind)) {
-      this.ctx.waitUntil(this.pushOfflineMembers(msg));
-    }
+    // 1.1.6：极光推送已永久关闭（jpushPush 直接 return），离线通知改由客户端轮询 / 实时 WS 负责。
+    // 原 pushOfflineMembers 每条消息都要全表扫描 SELECT DISTINCT nick FROM messages，
+    // 是每日 500 万行 SQL 读取上限被打满的主因，此处停止调用。
   }
 
   /* 给所有"离线"的历史成员推一条通知：排除发送者本人 + 当前在线者
@@ -690,6 +692,7 @@ export class ChatRoom extends DurableObject {
    *   1) 按推送目标 rid/alias 去重——多个昵称共用同一设备时只推一次；
    *   2) 时间窗口节流——同一目标 45 秒内只推一条，合并短时间内的一批消息。 */
   async pushOfflineMembers(msg) {
+    return; // 1.1.6：极光推送已关闭，保留函数体仅作历史参考，不再执行全表扫描
     try {
       // 历史出现过的昵称（去重）
       const rows = this.sql.exec('SELECT DISTINCT nick FROM messages').toArray();
