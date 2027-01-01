@@ -1,5 +1,5 @@
 /**
- * 便签 · 隐私聊天 — Cloudflare Worker 后端（1.1.6：移除极光离线推送死代码，消除每条消息的全表扫描）
+ * 便签 · 隐私聊天 — Cloudflare Worker 后端（1.1.7：补 kind+ts 复合索引，同步配置查询不再随历史增长）
  * 单一共享聊天室：两人（或多人）打开同一个网址即可实时聊天
  * - Durable Object 持有所有 WebSocket 连接（Hibernation 休眠省额度）
  * - SQLite 持久化消息历史；Durable Object storage 持久化图片/文件
@@ -15,6 +15,11 @@
  *   但 pushOfflineMembers 仍对每条消息执行 SELECT DISTINCT nick FROM messages 全表扫描
  *   （SQL 储存 21.87MB，无 nick 索引），成为每日 500 万行 SQL 读取上限被打满的主因。
  *   现直接停调用并让函数体立即返回，功能零损失；轮询仍 1 分钟，真人逻辑完全不变。
+ *
+ * 1.1.7 相对 1.1.6 仅一处：补 idx_messages_kind_ts(kind,ts) 复合索引。
+ *   真人连接末尾的 syncCfg 查询（WHERE kind IN (...) ORDER BY ts DESC LIMIT 80）
+ *   因同步类消息稀少、原仅有 ts 索引，需倒序翻遍整张消息表才能凑齐 80 条；
+ *   加索引后固定只读 80 行，行读彻底与聊天历史总量无关。
  */
 
 import { DurableObject } from 'cloudflare:workers';
@@ -126,6 +131,9 @@ export class ChatRoom extends DurableObject {
     `);
     // ts 索引：history / history_before 按 ts 倒序取，避免每次连接全表扫描（rows_read 爆额度）
     try { this.sql.exec('CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(ts)'); } catch {}
+    // 1.1.7：kind+ts 复合索引，供 syncCfg（WHERE kind IN (...) ORDER BY ts DESC LIMIT 80）使用，
+    // 否则同步类消息稀少时每次真人连接都要倒着翻完整张消息表，行读随历史总量增长
+    try { this.sql.exec('CREATE INDEX IF NOT EXISTS idx_messages_kind_ts ON messages(kind, ts)'); } catch {}
   }
 
   /* 定位缓存：逆地理 / 地点搜索结果缓存（7 天，减少第三方请求） */
